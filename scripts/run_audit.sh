@@ -16,6 +16,7 @@
 #      RSA_MIN_PUBLISH_AGE_HOURS RSA_TYPOSQUAT_DISTANCE GH_TOKEN RSA_DRY_RUN
 #      RSA_TARGET_DIR
 set -euo pipefail
+export PYTHONUTF8=1
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib.sh
 . "$HERE/lib.sh"
@@ -43,39 +44,74 @@ BASE_NAMES="${RSA_BASE_PKGS:-$(dirname "$LOCKDIFF_TSV")/base_pkgs.tsv}"
 SECTIONS="$WORK/sections.md"; : > "$SECTIONS"
 : > "$WORK/flagged.list"; : > "$WORK/clean.list"
 : > "$WORK/evidence.jsonl" 2>/dev/null || true
+: > "$WORK/incomplete.txt"
+: > "$WORK/audited.list"
+: > "$WORK/config.log"
+incomplete() {
+  log "run_audit: incomplete: $*"
+  printf '%s\n' "$*" >> "$WORK/incomplete.txt"
+}
 
 if [ ! -s "$LOCKDIFF_TSV" ]; then
   log "run_audit: no changed crates in $LOCKDIFF_TSV — nothing to do"
   exit 0
 fi
 
+RSA_BIN="$(rsa_bin)"
+export RSA_BIN
+
 # --- config (ignore/allow) -------------------------------------------------
 CONFIG_NORM="$WORK/config.norm"; : > "$CONFIG_NORM"
 if [ -f "$RSA_CONFIG" ]; then
-  python3 "$HERE/read_config.py" "$RSA_CONFIG" > "$CONFIG_NORM" 2>/dev/null || : > "$CONFIG_NORM"
+  if ! "$RSA_BIN" read-config "$RSA_CONFIG" > "$CONFIG_NORM" 2>>"$WORK/config.log"; then
+    : > "$CONFIG_NORM"
+    incomplete "could not parse config $RSA_CONFIG; no config suppressions applied"
+  fi
   log "run_audit: config $RSA_CONFIG -> $(count_lines "$CONFIG_NORM") rule(s)"
 fi
 # --- review ledger + cargo-vet import --------------------------------------
 REVIEWS_NORM="$WORK/reviews.norm"; : > "$REVIEWS_NORM"
 if [ -f "$REVIEWS" ]; then
-  python3 "$HERE/read_reviews.py" "$REVIEWS" > "$REVIEWS_NORM" 2>/dev/null || : > "$REVIEWS_NORM"
+  if ! "$RSA_BIN" read-reviews "$REVIEWS" > "$REVIEWS_NORM" 2>>"$WORK/config.log"; then
+    : > "$REVIEWS_NORM"
+    incomplete "could not parse review ledger $REVIEWS; no ledger suppressions applied"
+  fi
   log "run_audit: ledger $REVIEWS -> $(count_lines "$REVIEWS_NORM") sign-off(s)"
 fi
 # cargo-vet interop: treat existing supply-chain/audits.toml certifications as
 # sign-offs too (appended to the same normalized ledger).
 VET_AUDITS="${VET_AUDITS:-supply-chain/audits.toml}"
 if [ -f "$VET_AUDITS" ]; then
-  python3 "$HERE/read_vet.py" "$VET_AUDITS" >> "$REVIEWS_NORM" 2>/dev/null || true
+  if "$RSA_BIN" read-vet "$VET_AUDITS" > "$WORK/vet.norm" 2>>"$WORK/config.log"; then
+    cat "$WORK/vet.norm" >> "$REVIEWS_NORM"
+  else
+    incomplete "could not parse cargo-vet audits $VET_AUDITS; no cargo-vet suppressions applied"
+  fi
   log "run_audit: + cargo-vet $VET_AUDITS -> $(count_lines "$REVIEWS_NORM") total sign-off(s)"
 fi
 
 is_ignored() { awk -F'\t' -v c="$1" '$1=="IGNORE"&&$2==c{f=1} END{exit !f}' "$CONFIG_NORM"; }
 
+# grep exits 1 for no retained findings, but 2 for an invalid regex. Never turn
+# a rule error into an empty (apparently clean) lane, even with empty input.
+filter_findings() {
+  local rx="$1" f="$2" context="$3" status=0
+  [ -f "$f" ] || return 0
+  grep -viE -- "$rx" "$f" > "$f.filter.tmp" 2>>"$WORK/config.log" || status=$?
+  if [ "$status" -gt 1 ]; then
+    incomplete "$context contains an invalid regex; findings were not suppressed"
+    cat "$f"
+  else
+    cat "$f.filter.tmp"
+  fi
+  rm -f "$f.filter.tmp"
+}
+
 apply_allow() {
   local crate="$1" f="$2" rx
   rx="$(awk -F'\t' -v c="$crate" '$1=="ALLOW"&&$2==c{print $3}' "$CONFIG_NORM" 2>/dev/null | paste -sd'|' -)"
   [ -f "$f" ] || return 0
-  if [ -z "$rx" ]; then cat "$f"; else grep -viE "$rx" "$f" || true; fi
+  if [ -z "$rx" ]; then cat "$f"; else filter_findings "$rx" "$f" "allow rules for $crate"; fi
 }
 
 md_cell() { printf '%s' "$1" | sed 's/|/\\|/g'; }
@@ -90,6 +126,10 @@ crate_headline() {
   fi
   if awk -F'\t' '$2=="version-not-on-registry"{f=1} END{exit !f}' "$PROV_TSV_F" 2>/dev/null; then
     printf 'bumps to a version crates.io no longer lists (removed from the registry)'; return; fi
+  if awk -F'\t' '$2=="trustpub-downgrade"{f=1} END{exit !f}' "$PROV_TSV_F" 2>/dev/null; then
+    printf 'dropped from OIDC Trusted Publishing to a manual API token'; return; fi
+  if awk -F'\t' '$2=="trustpub-repo-changed"{f=1} END{exit !f}' "$PROV_TSV_F" 2>/dev/null; then
+    printf 'changed its OIDC Trusted Publishing source repository'; return; fi
   if awk -F'\t' '$2=="publisher-change"{f=1} END{exit !f}' "$PROV_TSV_F" 2>/dev/null; then
     printf 'is now published by a different account'; return; fi
   if awk -F'\t' '$2=="yanked"{f=1} END{exit !f}' "$PROV_TSV_F" 2>/dev/null; then
@@ -100,11 +140,25 @@ crate_headline() {
     printf 'was published %s, inside the fresh-version review window' \
       "$(cat "$CDIR/publish_age.txt" 2>/dev/null || printf 'very recently')"; return; fi
   if awk -F'\t' '$1=="critical"&&$2=="new-dep-typosquat"{f=1} END{exit !f}' "$NEWDEP_TSV_F" 2>/dev/null; then
-    printf 'pulls in a brand-new near-miss of a crate you already depend on, whose build script downloads and executes a remote payload'; return; fi
+    printf 'pulls in a brand-new near-miss of a crate you already depend on, whose compile-time code downloads and executes a remote payload'; return; fi
   if awk -F'\t' '$1=="critical"&&$2=="new-dep-build-script"{f=1} END{exit !f}' "$NEWDEP_TSV_F" 2>/dev/null; then
     printf 'pulls in a new dependency whose build script downloads and executes a remote payload'; return; fi
+  if awk -F'\t' '$1=="critical"&&$2=="proc-macro-fetch-exec"{f=1} END{exit !f}' "$NEWDEP_TSV_F" 2>/dev/null; then
+    printf 'pulls in a new proc-macro dependency that downloads and executes a remote payload at compile time'; return; fi
   if awk -F'\t' '$1=="high"&&$2=="new-dep-typosquat"{f=1} END{exit !f}' "$NEWDEP_TSV_F" 2>/dev/null; then
     printf 'pulls in a brand-new dependency whose name is one character from one you already depend on'; return; fi
+  if awk -F'\t' '$1=="critical"&&$2=="sandbox-net"{f=1} END{exit !f}' "$SANDBOX_TSV_F" 2>/dev/null; then
+    printf 'attempted outbound network access during sandboxed compile-time build'; return; fi
+  if awk -F'\t' '$1=="critical"&&$2=="sandbox-cred-read"{f=1} END{exit !f}' "$SANDBOX_TSV_F" 2>/dev/null; then
+    printf 'accessed canary credentials during sandboxed compile-time build'; return; fi
+  if awk -F'\t' '$1=="critical"&&$2=="sandbox-fs-escape"{f=1} END{exit !f}' "$SANDBOX_TSV_F" 2>/dev/null; then
+    printf 'attempted to write outside the build sandbox during compile-time execution'; return; fi
+  if awk -F'\t' '$2=="sandbox-exec"{f=1} END{exit !f}' "$SANDBOX_TSV_F" 2>/dev/null; then
+    printf 'spawned unexpected processes during sandboxed compile-time build'; return; fi
+  if awk -F'\t' '$2=="proc-macro-fetch-exec"{f=1} END{exit !f}' "$SRC_TSV_F" 2>/dev/null; then
+    printf 'has a proc-macro that downloads and executes a remote payload at compile time'; return; fi
+  if awk -F'\t' '$2=="proc-macro-alarm"{f=1} END{exit !f}' "$SRC_TSV_F" 2>/dev/null; then
+    printf 'has a proc-macro referencing process / network / fs APIs at compile time'; return; fi
   if awk -F'\t' '$2=="build-script"{f=1} END{exit !f}' "$SRC_TSV_F" 2>/dev/null; then
     printf 'added or changed a build script that runs at compile time'; return; fi
   if awk -F'\t' '$2=="proc-macro"{f=1} END{exit !f}' "$SRC_TSV_F" 2>/dev/null; then
@@ -141,6 +195,7 @@ while IFS= read -r _line || [ -n "$_line" ]; do
   INDEX=$((INDEX + 1))
   if [ "$INDEX" -gt "$MAX_CRATES" ]; then
     NOTAUDITED="${NOTAUDITED:+$NOTAUDITED, }\`$name\`"
+    incomplete "$name $newv was not audited (max-crates=$MAX_CRATES)"
     continue
   fi
   if is_ignored "$name"; then
@@ -151,21 +206,48 @@ while IFS= read -r _line || [ -n "$_line" ]; do
 
   CRATES_DONE=$((CRATES_DONE + 1))
   CDIR="$WORK/crates/$name"; mkdir -p "$CDIR"
+  if grep -qxF "$CDIR" "$WORK/audited.list"; then
+    CDIR="$WORK/crates/$name-$newv"; mkdir -p "$CDIR"
+  fi
+  printf '%s\n' "$CDIR" >> "$WORK/audited.list"
+  # Optional lanes may be disabled on a subsequent run using the same WORK.
+  # Clear their cached rendering/evidence before deciding which lanes to run.
+  : > "$CDIR/advisory.filtered"
+  : > "$CDIR/provenance.filtered"
+  : > "$CDIR/sandbox.filtered"
+  : > "$CDIR/publish_age.txt"
+  rm -f "$CDIR/sandbox_findings.tsv" "$CDIR/sandbox_summary.json"
+  printf 'disabled\n' > "$CDIR/advisory_status.txt"
+  printf 'disabled\n' > "$CDIR/provenance_status.txt"
   log "=== auditing $name : ${oldv:-<new>} -> $newv ==="
 
   OLD_RLIB=""; OLD_ERR=""
   if [ -n "${oldv:-}" ]; then
-    if OLD_RLIB="$("$HERE/build_crate.sh" "$oldv" "$name" "$CDIR/old" 2>>"$CDIR/build.log")"; then :; else
+    if OLD_RLIB="$(env -u GH_TOKEN -u GITHUB_TOKEN "$HERE/build_crate.sh" "$oldv" "$name" "$CDIR/old" 2>>"$CDIR/build.log")"; then :; else
       OLD_RLIB=""; OLD_ERR="1"
     fi
   fi
   NEW_RLIB=""; NEW_ERR=""
-  if NEW_RLIB="$("$HERE/build_crate.sh" "$newv" "$name" "$CDIR/new" 2>>"$CDIR/build.log")"; then :; else
+  if NEW_RLIB="$(env -u GH_TOKEN -u GITHUB_TOKEN "$HERE/build_crate.sh" "$newv" "$name" "$CDIR/new" 2>>"$CDIR/build.log")"; then :; else
     NEW_RLIB=""; NEW_ERR="1"
+  fi
+  [ -z "$NEW_ERR" ] || incomplete "$name $newv could not be built for symbol inspection"
+  [ -z "$OLD_ERR" ] || incomplete "$name $oldv could not be built for the symbol baseline"
+
+  # sandbox trace lane (parsed even when build failed, e.g. blocked build.rs panic)
+  SANDBOX_TSV_F="$CDIR/sandbox.filtered"; : > "$SANDBOX_TSV_F"
+  if [ -f "$CDIR/new/sandbox_trace.json" ]; then
+    if "$RSA_BIN" parse-sandbox-trace "$CDIR/new/sandbox_trace.json" \
+        "$CDIR/sandbox_findings.tsv" "$CDIR/sandbox_summary.json" 2>>"$CDIR/build.log"; then
+      apply_allow "$name" "$CDIR/sandbox_findings.tsv" > "$SANDBOX_TSV_F" 2>/dev/null || true
+    else
+      incomplete "$name $newv sandbox trace could not be parsed"
+    fi
   fi
 
   # capability lanes (allow-filtered) -----------------------------------------
-  "$HERE/inspect_source.sh" "$name" "${oldv:-}" "$newv" "$CDIR" >/dev/null 2>>"$CDIR/build.log" || true
+  "$HERE/inspect_source.sh" "$name" "${oldv:-}" "$newv" "$CDIR" >/dev/null 2>>"$CDIR/build.log" \
+    || incomplete "$name $newv source inspection failed"
   apply_allow "$name" "$CDIR/source_findings.tsv" > "$CDIR/source_findings.filtered" 2>/dev/null || true
   SRC_TSV_F="$CDIR/source_findings.filtered"
 
@@ -218,10 +300,15 @@ while IFS= read -r _line || [ -n "$_line" ]; do
       # against is this crate's old lockfile, and an exported value would
       # outlive the iteration that computed it.
       RSA_TREE_NAMES="$CDIR/tree_names.txt" \
-        "$HERE/inspect_new_dep.sh" "$dep" "$depv" "$DEPDIR" >/dev/null 2>>"$CDIR/build.log" || true
+        "$HERE/inspect_new_dep.sh" "$dep" "$depv" "$DEPDIR" >/dev/null 2>>"$CDIR/build.log" \
+        || incomplete "$dep $depv dependency inspection failed"
+      if awk -F'\t' '$2=="new-dep-not-inspected" || $2=="new-dep-build-script-unreadable" {f=1} END{exit !f}' "$DEPDIR/newdep_findings.tsv"; then
+        incomplete "$dep $depv dependency source could not be inspected"
+      fi
       cat "$DEPDIR/newdep_findings.tsv" >> "$NEWDEP_TSV" 2>/dev/null || true
     done < "$CDIR/new_deps.tsv"
     if [ -n "$DEPCAPPED" ]; then
+      incomplete "$name $newv has $DEPCAPPED_N dependencies not source-inspected (max-new-deps=$MAX_NEW_DEPS)"
       log "run_audit: $name pulls $DEPCAPPED_N new dep(s) over max-new-deps=$MAX_NEW_DEPS — NOT source-inspected: $DEPCAPPED"
       printf 'none\tnew-dep-cap\t\t\t%s\n' \
         "$DEPCAPPED_N new dependenc(ies) over \`max-new-deps\`=$MAX_NEW_DEPS were NOT source-inspected: $DEPCAPPED" >> "$NEWDEP_TSV"
@@ -249,10 +336,13 @@ while IFS= read -r _line || [ -n "$_line" ]; do
   ADDED_COUNT=0
   RISK_TSV_F="$CDIR/risk.filtered"; : > "$RISK_TSV_F"
   if [ -n "$NEW_RLIB" ]; then
-    "$HERE/diff_symbols.sh" "$OLD_RLIB" "$NEW_RLIB" "$CDIR" >/dev/null 2>>"$CDIR/build.log" || true
-    ADDED_COUNT="$(count_lines "$CDIR/added_syms.txt")"
-    "$HERE/risk_check.sh" "$CDIR/added_syms.txt" "$CDIR" >/dev/null 2>>"$CDIR/build.log" || true
-    apply_allow "$name" "$CDIR/risk.tsv" > "$RISK_TSV_F" 2>/dev/null || true
+    if "$HERE/diff_symbols.sh" "$OLD_RLIB" "$NEW_RLIB" "$CDIR" >/dev/null 2>>"$CDIR/build.log" \
+      && "$HERE/risk_check.sh" "$CDIR/added_syms.txt" "$CDIR" >/dev/null 2>>"$CDIR/build.log"; then
+      ADDED_COUNT="$(count_lines "$CDIR/added_syms.txt")"
+      apply_allow "$name" "$CDIR/risk.tsv" > "$RISK_TSV_F" 2>/dev/null || true
+    else
+      incomplete "$name $newv symbol inspection failed"
+    fi
   fi
 
   # ledger ratchet ------------------------------------------------------------
@@ -266,14 +356,16 @@ while IFS= read -r _line || [ -n "$_line" ]; do
     local f="$1"; [ -f "$f" ] || return 0
     if [ "$FULLY_REVIEWED" -eq 1 ]; then : > "$f"
     elif [ -n "$LEDGER_RX" ]; then
-      grep -viE "$LEDGER_RX" "$f" > "$f.tmp" 2>/dev/null || true; mv "$f.tmp" "$f"
+      filter_findings "$LEDGER_RX" "$f" "review patterns for $name $newv" > "$f.tmp"
+      mv "$f.tmp" "$f"
     fi
   }
   HAD_CAP=0
-  { [ -s "$SRC_TSV_F" ] || [ -s "$RISK_TSV_F" ] || awk -F'\t' '$1=="medium"{f=1} END{exit !f}' "$DEP_TSV_F" 2>/dev/null; } && HAD_CAP=1
-  ledger_filter "$SRC_TSV_F"; ledger_filter "$DEP_TSV_F"; ledger_filter "$RISK_TSV_F"
+  { [ -s "$SRC_TSV_F" ] || [ -s "$SANDBOX_TSV_F" ] || [ -s "$RISK_TSV_F" ] || awk -F'\t' '$1=="medium"{f=1} END{exit !f}' "$DEP_TSV_F" 2>/dev/null; } && HAD_CAP=1
+  ledger_filter "$SRC_TSV_F"; ledger_filter "$SANDBOX_TSV_F"; ledger_filter "$DEP_TSV_F"; ledger_filter "$RISK_TSV_F"
 
   SRC_TIER="$(max_tier "$SRC_TSV_F")"
+  SANDBOX_TIER="$(max_tier "$SANDBOX_TSV_F")"
   DEP_TIER="$(max_tier "$DEP_TSV_F")"
   MATCH_COUNT="$(count_lines "$RISK_TSV_F")"
   SYM_TIER="$(max_tier "$RISK_TSV_F")"
@@ -286,7 +378,11 @@ while IFS= read -r _line || [ -n "$_line" ]; do
   [ -n "${RSA_FIXTURES:-}" ] && [ -d "${RSA_FIXTURES}/${name}-${newv}" ] && is_fixture=1
   PROV_TSV_F="$CDIR/provenance_findings.tsv"; : > "$PROV_TSV_F"; PROV_TIER="none"
   if [ "${RSA_CHECK_PROVENANCE:-1}" != "0" ] && { [ "$is_fixture" -eq 0 ] || [ -n "${RSA_CRATESIO_FIXTURE:-}" ]; }; then
-    "$HERE/provenance.sh" "$name" "${oldv:-}" "$newv" "$CDIR" >/dev/null 2>>"$CDIR/build.log" || true
+    "$HERE/provenance.sh" "$name" "${oldv:-}" "$newv" "$CDIR" >/dev/null 2>>"$CDIR/build.log" \
+      || incomplete "$name $newv provenance check failed"
+    if [ "$(cat "$CDIR/provenance_status.txt")" != checked ]; then
+      incomplete "$name $newv requested provenance check unavailable"
+    fi
     apply_allow "$name" "$CDIR/provenance_findings.tsv" > "$CDIR/provenance.filtered" 2>/dev/null || true
     PROV_TSV_F="$CDIR/provenance.filtered"; PROV_TIER="$(max_tier "$PROV_TSV_F")"
   fi
@@ -294,7 +390,11 @@ while IFS= read -r _line || [ -n "$_line" ]; do
   [ -s "$CDIR/publish_age.txt" ] && PUB_AGE="$(cat "$CDIR/publish_age.txt")"
   ADV_TSV_F="$CDIR/advisory_findings.tsv"; : > "$ADV_TSV_F"; ADV_TIER="none"
   if [ "${RSA_CHECK_ADVISORIES:-1}" != "0" ] && { [ "$is_fixture" -eq 0 ] || [ -n "${RSA_ADVISORY_FIXTURE:-}" ]; }; then
-    "$HERE/advisories.sh" "$name" "$newv" "$CDIR" >/dev/null 2>>"$CDIR/build.log" || true
+    "$HERE/advisories.sh" "$name" "$newv" "$CDIR" >/dev/null 2>>"$CDIR/build.log" \
+      || incomplete "$name $newv advisory check failed"
+    if [ "$(cat "$CDIR/advisory_status.txt")" != checked ]; then
+      incomplete "$name $newv requested advisory check unavailable"
+    fi
     apply_allow "$name" "$CDIR/advisory_findings.tsv" > "$CDIR/advisory.filtered" 2>/dev/null || true
     ADV_TSV_F="$CDIR/advisory.filtered"; ADV_TIER="$(max_tier "$ADV_TSV_F")"
     ADVISORY_COUNT=$((ADVISORY_COUNT + $(count_lines "$ADV_TSV_F")))
@@ -302,7 +402,7 @@ while IFS= read -r _line || [ -n "$_line" ]; do
 
   # crate tier ----------------------------------------------------------------
   CTIER="none"
-  for t in "$SYM_TIER" "$SRC_TIER" "$DEP_TIER" "$NEWDEP_TIER" "$PROV_TIER" "$ADV_TIER"; do
+  for t in "$SYM_TIER" "$SRC_TIER" "$SANDBOX_TIER" "$DEP_TIER" "$NEWDEP_TIER" "$PROV_TIER" "$ADV_TIER"; do
     [ "$(tier_rank "$t")" -gt "$(tier_rank "$CTIER")" ] && CTIER="$t"
   done
   if [ "$(tier_rank "$CTIER")" -gt "$(tier_rank "$OVERALL")" ]; then
@@ -362,6 +462,14 @@ while IFS= read -r _line || [ -n "$_line" ]; do
       done < "$PROV_TSV_F"
       printf '\n'
     fi
+    if [ -s "$SANDBOX_TSV_F" ]; then
+      printf '**Compile-time sandbox trace (kernel-enforced):**\n\n'
+      while IFS=$'\t' read -r t kind detail; do
+        [ -n "$t" ] || continue
+        printf '%s%s **%s** — %s\n' '- ' "$(tier_emoji "$t")" "$kind" "$detail"
+      done < "$SANDBOX_TSV_F"
+      printf '\n'
+    fi
     if [ -s "$SRC_TSV_F" ]; then
       printf '**Compile-time surface:**\n\n'
       while IFS=$'\t' read -r t kind detail; do
@@ -372,6 +480,11 @@ while IFS= read -r _line || [ -n "$_line" ]; do
       if [ -s "$CDIR/build_rs.diff" ]; then
         printf '<details><summary>📄 show build script</summary>\n\n```diff\n'
         sed 's/```/`​``/g' "$CDIR/build_rs.diff"
+        printf '\n```\n</details>\n\n'
+      fi
+      if [ -s "$CDIR/proc_macro_excerpt.txt" ]; then
+        printf '<details><summary>📄 show proc-macro excerpt</summary>\n\n```rust\n'
+        sed 's/```/`​``/g' "$CDIR/proc_macro_excerpt.txt"
         printf '\n```\n</details>\n\n'
       fi
     fi
@@ -395,6 +508,15 @@ while IFS= read -r _line || [ -n "$_line" ]; do
           x="$CDIR/newdeps/$d-$v/build_rs_excerpt.txt"
           if [ -s "$x" ]; then
             printf '<details><summary>📄 show build script of `%s` %s</summary>\n\n```rust\n' "$d" "$v"
+            sed 's/```/`​``/g' "$x"
+            printf '\n```\n</details>\n\n'
+          fi
+        done
+      awk -F'\t' '$2=="proc-macro-fetch-exec" && ($1=="critical"||$1=="medium") {print $3 "\t" $4}' "$NEWDEP_TSV_F" \
+      | while IFS=$'\t' read -r d v; do
+          x="$CDIR/newdeps/$d-$v/proc_macro_excerpt.txt"
+          if [ -s "$x" ]; then
+            printf '<details><summary>📄 show proc-macro excerpt of `%s` %s</summary>\n\n```rust\n' "$d" "$v"
             sed 's/```/`​``/g' "$x"
             printf '\n```\n</details>\n\n'
           fi
@@ -456,6 +578,15 @@ fi
 if [ -n "$NOTAUDITED" ]; then
   printf '⏭️ Not audited (over `max-crates`=%s): %s\n\n' "$MAX_CRATES" "$NOTAUDITED" >> "$SECTIONS"
 fi
+COMPLETE=true
+if [ -s "$WORK/incomplete.txt" ]; then
+  COMPLETE=false
+  {
+    printf '> ⚠️ Audit incomplete. Review is required even if no findings were flagged.\n\n'
+    sed 's/^/- /' "$WORK/incomplete.txt"
+    printf '\n'
+  } >> "$SECTIONS"
+fi
 
 # --- Dependabot / Renovate recommendation ----------------------------------
 PR_AUTHOR="${PR_AUTHOR:-}"; is_bot=0
@@ -463,12 +594,12 @@ case "$PR_AUTHOR" in
   dependabot*|renovate*|*\[bot\]) is_bot=1;;
 esac
 RECOMMENDATION="review"
-[ "$(tier_rank "$OVERALL")" -eq 0 ] && RECOMMENDATION="auto-merge"
+[ "$(tier_rank "$OVERALL")" -eq 0 ] && [ "$COMPLETE" = true ] && RECOMMENDATION="auto-merge"
 if [ "$is_bot" -eq 1 ]; then
   if [ "$RECOMMENDATION" = "auto-merge" ]; then
     banner="> 🤖 **Bot dependency bump — ✅ no new capability, advisory, or provenance change. Safe to auto-merge.**"
   else
-    banner="> 🤖 **Bot dependency bump — ⚠️ changed the risk surface (see below). Review before merging.**"
+    banner="> 🤖 **Bot dependency bump: findings or incomplete inspection require review before merging.**"
   fi
   # Prepend by streaming, not "$(cat)": command substitution strips the trailing
   # newlines and the next block's `---` then glues onto the last `</details>`.
@@ -479,7 +610,22 @@ fi
 REPORT="$WORK/audit-report.json"
 OVERALL="$OVERALL" FAIL_ON="$FAIL_ON" RECOMMENDATION="$RECOMMENDATION" \
 AUDITED="$CRATES_DONE" FLAGGED="$FLAGGED" \
-python3 "$HERE/build_report.py" "$WORK/crates" > "$REPORT" 2>>"$WORK/report.log" || true
+"$RSA_BIN" build-report "$WORK/crates" "$WORK/audited.list" > "$REPORT" 2>>"$WORK/report.log"
+
+# --- SARIF 2.1.0 report (GitHub Code Scanning) -----------------------------
+case "${MANIFEST_DIR:-.}" in
+  "" | ".") LOCKPATH="Cargo.lock" ;;
+  *)        LOCKPATH="${MANIFEST_DIR%/}/Cargo.lock" ;;
+esac
+LOCKFILE="${RSA_LOCKFILE:-$LOCKPATH}"
+SARIF_NAME="${RSA_SARIF_FILE:-audit-report.sarif}"
+case "$SARIF_NAME" in
+  /*|[A-Za-z]:/*|[A-Za-z]:\\*) SARIF="$SARIF_NAME" ;;
+  *) SARIF="$WORK/$SARIF_NAME" ;;
+esac
+mkdir -p "$(dirname "$SARIF")"
+"$RSA_BIN" build-sarif "$REPORT" "$LOCKFILE" --lockfile-uri "$LOCKPATH" \
+  > "$SARIF" 2>>"$WORK/report.log"
 
 log "run_audit: overall=$OVERALL crates=$CRATES_DONE flagged=$FLAGGED_COUNT reco=$RECOMMENDATION advisories=$ADVISORY_COUNT"
 set_output "tier=$OVERALL"
@@ -488,11 +634,13 @@ set_output "flagged=$FLAGGED"
 set_output "build-script-changes=$BUILD_SCRIPT_CHANGES"
 set_output "advisories=$ADVISORY_COUNT"
 set_output "recommendation=$RECOMMENDATION"
+set_output "complete=$COMPLETE"
 set_output "report=$REPORT"
+set_output "sarif=$SARIF"
 
 OVERALL_TIER="$OVERALL" OVERALL_CRATE="$OVERALL_CRATE" OVERALL_REASON="$OVERALL_REASON" \
 CRATE_COUNT="$CRATES_DONE" FLAGGED_COUNT="$FLAGGED_COUNT" ADVISORY_COUNT="$ADVISORY_COUNT" \
-RECOMMENDATION="$RECOMMENDATION" SECTIONS_FILE="$SECTIONS" \
+RECOMMENDATION="$RECOMMENDATION" AUDIT_COMPLETE="$COMPLETE" SECTIONS_FILE="$SECTIONS" \
   "$HERE/post_comment.sh"
 
 # --- gating ----------------------------------------------------------------

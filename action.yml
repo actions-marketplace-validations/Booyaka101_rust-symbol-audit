@@ -57,6 +57,14 @@ inputs:
     description: "Directory (repo-relative) holding the Cargo.lock to watch, for monorepos / non-root workspaces (e.g. 'backend'). Defaults to the repo root."
     required: false
     default: "."
+  sarif-file:
+    description: "Filename (under the runner temp work dir, or absolute path) for the SARIF 2.1.0 report. Defaults to 'audit-report.sarif'."
+    required: false
+    default: "audit-report.sarif"
+  sandbox:
+    description: "Linux kernel build sandbox mode (Landlock + seccomp-bpf + unprivileged netns + canary credentials): auto (enforce on Linux, fail closed on unsupported Linux kernels), require (always fail closed if unavailable), or off (allow unsandboxed builds)."
+    required: false
+    default: "auto"
 
 outputs:
   changed:
@@ -75,11 +83,17 @@ outputs:
     description: "Count of known RustSec/OSV advisories found across audited crates."
     value: ${{ steps.audit.outputs.advisories }}
   recommendation:
-    description: "auto-merge (overall tier none) or review — useful for gating Dependabot auto-merge."
+    description: "auto-merge (tier none and complete inspection) or review."
     value: ${{ steps.audit.outputs.recommendation }}
+  complete:
+    description: "Whether all non-ignored changes received build, symbol, source and enabled registry checks within the configured caps. Not a guarantee of detection completeness."
+    value: ${{ steps.audit.outputs.complete }}
   report:
     description: "Path to the machine-readable audit-report.json evidence file."
     value: ${{ steps.audit.outputs.report }}
+  sarif:
+    description: "Path to the SARIF 2.1.0 report for GitHub Code Scanning."
+    value: ${{ steps.audit.outputs.sarif }}
 
 runs:
   using: "composite"
@@ -112,6 +126,16 @@ runs:
         fi
         rustfilt --version || true
 
+    - name: Build rust-symbol-audit helper
+      id: tool
+      shell: bash
+      run: |
+        CARGO_TARGET_DIR="$RUNNER_TEMP/rsa-tool-target" \
+          cargo build --release --locked --quiet --manifest-path "${{ github.action_path }}/Cargo.toml"
+        bin="$RUNNER_TEMP/rsa-tool-target/release/rust-symbol-audit"
+        [ -f "${bin}.exe" ] && bin="${bin}.exe"
+        echo "bin=$bin" >> "$GITHUB_OUTPUT"
+
     - name: Parse Cargo.lock diff
       id: parse
       shell: bash
@@ -141,18 +165,24 @@ runs:
         RSA_CHECK_ADVISORIES: ${{ inputs.check-advisories == 'false' && '0' || '1' }}
         RSA_MIN_PUBLISH_AGE_HOURS: ${{ inputs.min-publish-age-hours }}
         RSA_COMMENT: ${{ inputs.comment }}
+        MANIFEST_DIR: ${{ inputs.manifest-dir }}
+        RSA_SARIF_FILE: ${{ inputs.sarif-file }}
+        RSA_SANDBOX: ${{ inputs.sandbox }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         GITHUB_REPOSITORY: ${{ github.repository }}
         LOCKDIFF_TSV: ${{ runner.temp }}/rsa/lockdiff.tsv
         WORK: ${{ runner.temp }}/rsa
+        RSA_BIN: ${{ steps.tool.outputs.bin }}
       run: |
         "${{ github.action_path }}/scripts/run_audit.sh"
 
     - name: Upload audit evidence report
-      if: steps.parse.outputs.changed == 'true' && steps.audit.outputs.report != ''
+      if: always() && steps.parse.outputs.changed == 'true' && steps.audit.outputs.report != ''
       uses: actions/upload-artifact@v7
       with:
         name: rust-symbol-audit-report
-        path: ${{ runner.temp }}/rsa/audit-report.json
+        path: |
+          ${{ steps.audit.outputs.report }}
+          ${{ steps.audit.outputs.sarif }}
         if-no-files-found: ignore

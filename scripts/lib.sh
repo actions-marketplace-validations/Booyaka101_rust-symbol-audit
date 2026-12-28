@@ -10,9 +10,37 @@
 NM="${NM:-nm}"
 RUSTFILT="${RUSTFILT:-rustfilt}"
 
-# Directory this library lives in, so helpers can find sibling scripts
-# (code_scan.py, typosquat.py) regardless of which script sourced lib.sh.
+# Directory this library lives in, so helpers can locate sibling scripts and the
+# compiled rust-symbol-audit binary regardless of which script sourced lib.sh.
 RSA_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# rsa_bin -> path to the compiled rust-symbol-audit binary, building it once if missing.
+rsa_bin() {
+  if [ -n "${RSA_BIN:-}" ] && [ -x "${RSA_BIN}" ]; then
+    printf '%s\n' "$RSA_BIN"
+    return 0
+  fi
+  local root cand
+  root="$(cd "$RSA_LIB_DIR/.." && pwd)"
+  for cand in \
+    "$root/target/release/rust-symbol-audit" \
+    "$root/target/release/rust-symbol-audit.exe" \
+    "$(command -v rust-symbol-audit 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  log "building rust-symbol-audit helper (first run)"
+  cargo build --release --locked --quiet --manifest-path "$root/Cargo.toml" >&2
+  for cand in "$root/target/release/rust-symbol-audit" "$root/target/release/rust-symbol-audit.exe"; do
+    if [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
 
 log() { printf '[rust-symbol-audit] %s\n' "$*" >&2; }
 
@@ -135,67 +163,76 @@ SRC_ALARM='process::command|command::new|::exec|tcpstream|udpsocket|std::net|req
 # (serde, proc-macro2, quote, thiserror, libc, anyhow, zerocopy...) because they
 # carry blog/issue/license URLs in comments and error strings. Requiring a real
 # client (reqwest/ureq/curl/wget/raw sockets) and stripping comments first (see
-# code_scan.py) takes that to 0 while still catching the curl-based payload.
+# src/code_scan.rs) takes that to 0 while still catching the curl-based payload.
 SRC_FETCH='reqwest|ureq|isahc|attohttpc|minreq|\bhyper\b|\bcurl\b|\bwget\b|tcpstream|udpsocket|std::net'
 SRC_EXEC='process::command|command::new|::exec|::spawn|/bin/sh|/bin/bash|powershell|cmd\.exe'
 
-# manifest_has <src_dir> <regex> -> 0 if that dir's Cargo.toml matches.
-manifest_has() {
-  [ -n "$1" ] && [ -f "$1/Cargo.toml" ] && grep -qiE "$2" "$1/Cargo.toml"
-}
-
-# build_rs_path <src_dir> -> path to the build script if the crate has one,
-# including a custom `build = "path"` in [package]. Always exits 0.
-build_rs_path() {
-  local d="$1" p
-  [ -n "$d" ] || return 0
-  if [ -f "$d/build.rs" ]; then printf '%s\n' "$d/build.rs"; return 0; fi
-  p="$(grep -E '^[[:space:]]*build[[:space:]]*=' "$d/Cargo.toml" 2>/dev/null \
-        | sed -E 's/.*=[[:space:]]*"([^"]+)".*/\1/' | head -1 || true)"
-  if [ -n "$p" ] && [ -f "$d/$p" ]; then printf '%s\n' "$d/$p"; fi
-  return 0
-}
-
 # inspect_crate_dir <src_dir> -> compile-time facts for ONE source directory
 # (no old side), as key<TAB>value lines on stdout:
-#   build_script <path>      the build script, if any (incl. custom `build =`)
-#   readable     0|1         could the build script actually be read
-#   alarm        0|1         build script CODE matches SRC_ALARM (comments stripped)
-#   fetch_exec   0|1         build script CODE matches SRC_FETCH AND SRC_EXEC
-#   proc_macro   0|1         Cargo.toml declares proc-macro = true
-#   links        <lib>       Cargo.toml declares links = "<lib>"
+#   build_script  <path>     the build script, if any (incl. custom `build =`)
+#   readable      0|1        could the build script actually be read
+#   alarm         0|1        build script CODE matches SRC_ALARM (comments stripped)
+#   fetch_exec    0|1        build script CODE matches SRC_FETCH AND SRC_EXEC
+#   proc_macro    0|1        Cargo.toml declares proc-macro = true
+#   pm_alarm      0|1        proc-macro src/**/*.rs CODE matches SRC_ALARM
+#   pm_fetch_exec 0|1        proc-macro src/**/*.rs CODE matches SRC_FETCH AND SRC_EXEC
+#   pm_match_file <relpath>  first matching proc-macro source file (on hit)
+#   pm_match_line <lineno>   1-based line number of match (on hit)
+#   links         <lib>      Cargo.toml declares links = "<lib>"
 # Emits nothing for a missing dir. Both the audited-crate diff and the
 # new-dependency classifier read these same facts.
 inspect_crate_dir() {
-  local d="$1" bs lib
+  local d="$1" bs manifest scan pm pm_scan bin
   [ -n "$d" ] && [ -d "$d" ] || return 0
-  bs="$(build_rs_path "$d" || true)"
+  bin="$(rsa_bin)" || return 1
+  manifest="$("$bin" manifest-facts "$d")" || return 1
+  printf '%s\n' "$manifest"
+  bs="$(printf '%s\n' "$manifest" | awk -F'\t' '$1=="build_script"{print $2; exit}')"
   if [ -n "$bs" ]; then
-    printf 'build_script\t%s\n' "$bs"
     if [ -r "$bs" ] && grep -q '' "$bs" 2>/dev/null; then
-      printf 'readable\t1\n'
       # Both facts come from one pass over the script's real code, comments
       # stripped. Measured: 23 of 224 real build scripts matched SRC_ALARM only
       # through a URL in a comment (every icu_*_data crate, portable-atomic,
       # radium), which used to escalate an added build script to critical for no
-      # reason. See code_scan.py.
-      SRC_ALARM="$SRC_ALARM" SRC_FETCH="$SRC_FETCH" SRC_EXEC="$SRC_EXEC" \
-        python3 "$RSA_LIB_DIR/code_scan.py" "$bs" 2>/dev/null \
-        || printf 'alarm\t0\nfetch_exec\t0\n'
+      # reason. See src/code_scan.rs.
+      if scan="$(SRC_ALARM="$SRC_ALARM" SRC_FETCH="$SRC_FETCH" SRC_EXEC="$SRC_EXEC" \
+        "$bin" code-scan "$bs" 2>/dev/null)"; then
+        printf 'readable\t1\n%s\n' "$scan"
+      else
+        printf 'readable\t0\n'
+        return 1
+      fi
     else
       printf 'readable\t0\nalarm\t0\nfetch_exec\t0\n'
     fi
   fi
-  if manifest_has "$d" '^[[:space:]]*proc-macro[[:space:]]*=[[:space:]]*true'; then
-    printf 'proc_macro\t1\n'
-  else
-    printf 'proc_macro\t0\n'
+  pm="$(printf '%s\n' "$manifest" | awk -F'\t' '$1=="proc_macro"{print $2; exit}')"
+  if [ "$pm" = "1" ]; then
+    if pm_scan="$(SRC_ALARM="$SRC_ALARM" SRC_FETCH="$SRC_FETCH" SRC_EXEC="$SRC_EXEC" \
+      "$bin" code-scan --dir "$d" 2>/dev/null)"; then
+      printf '%s\n' "$pm_scan" | sed 's/^/pm_/'
+    else
+      printf 'pm_alarm\t0\npm_fetch_exec\t0\n'
+      return 1
+    fi
   fi
-  if manifest_has "$d" '^[[:space:]]*links[[:space:]]*='; then
-    lib="$(grep -E '^[[:space:]]*links[[:space:]]*=' "$d/Cargo.toml" \
-            | sed -E 's/.*=[[:space:]]*"([^"]+)".*/\1/' | head -1 || true)"
-    printf 'links\t%s\n' "${lib:-unknown}"
-  fi
+}
+
+# write_pm_excerpt <src_dir> <rel_file> <match_line> <out_file> <label>
+# Write a bounded (at most 12 source lines) excerpt around match_line for inline
+# rendering in the PR comment.
+write_pm_excerpt() {
+  local src="$1" rel="$2" line="$3" out="$4" label="$5"
+  [ -n "$src" ] && [ -n "$rel" ] && [ -f "$src/$rel" ] || return 0
+  case "$line" in ''|*[!0-9]*) line=1 ;; esac
+  [ "$line" -lt 1 ] && line=1
+  local start=$((line - 3))
+  [ "$start" -lt 1 ] && start=1
+  local end=$((start + 11))
+  {
+    printf '# %s (%s:%s), up to 12 lines:\n' "$label" "$rel" "$line"
+    awk -v s="$start" -v e="$end" 'NR>=s && NR<=e { print }' "$src/$rel"
+  } > "$out" 2>/dev/null || true
 }
 
 # fact <key> <facts_file> -> value of the first matching key, empty if absent.

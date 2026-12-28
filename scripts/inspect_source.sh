@@ -27,6 +27,8 @@ mkdir -p "$OUTDIR"
 TSV="$OUTDIR/source_findings.tsv"
 JSON="$OUTDIR/source.json"
 : > "$TSV"
+: > "$OUTDIR/build_rs.diff"
+: > "$OUTDIR/proc_macro_excerpt.txt"
 
 OLD_SRC="$(crate_src_dir "$CRATE" "$OLDV" || true)"
 NEW_SRC="$(crate_src_dir "$CRATE" "$NEWV" || true)"
@@ -75,8 +77,34 @@ if [ -n "$NEW_BS" ]; then
 fi
 
 # --- proc-macro lane -------------------------------------------------------
-if [ "$(fact proc_macro "$NEW_FACTS")" = "1" ] && [ "$(fact proc_macro "$OLD_FACTS")" != "1" ]; then
-  add_finding high proc-macro "crate is now a proc-macro — it executes code inside the compiler when your project builds"
+PM_EXCERPT="$OUTDIR/proc_macro_excerpt.txt"
+if [ "$(fact proc_macro "$NEW_FACTS")" = "1" ]; then
+  NEW_PM_FE="$(fact pm_fetch_exec "$NEW_FACTS")"
+  NEW_PM_ALARM="$(fact pm_alarm "$NEW_FACTS")"
+  PM_FILE="$(fact pm_match_file "$NEW_FACTS")"
+  PM_LINE="$(fact pm_match_line "$NEW_FACTS")"
+  PM_LOC="${PM_FILE:+ ($PM_FILE:${PM_LINE:-1})}"
+  if [ "$(fact proc_macro "$OLD_FACTS")" != "1" ]; then
+    if [ "$NEW_PM_FE" = "1" ]; then
+      add_finding critical proc-macro-fetch-exec "crate is now a proc-macro whose source${PM_LOC} downloads and executes a remote payload at compile time"
+      write_pm_excerpt "$NEW_SRC" "$PM_FILE" "$PM_LINE" "$PM_EXCERPT" "proc-macro source of $CRATE $NEWV"
+    elif [ "$NEW_PM_ALARM" = "1" ]; then
+      add_finding critical proc-macro-alarm "crate is now a proc-macro whose source${PM_LOC} references process / network / fs APIs (executes inside the compiler at compile time)"
+      write_pm_excerpt "$NEW_SRC" "$PM_FILE" "$PM_LINE" "$PM_EXCERPT" "proc-macro source of $CRATE $NEWV"
+    else
+      add_finding high proc-macro "crate is now a proc-macro — it executes code inside the compiler when your project builds"
+    fi
+  else
+    OLD_PM_FE="$(fact pm_fetch_exec "$OLD_FACTS")"
+    OLD_PM_ALARM="$(fact pm_alarm "$OLD_FACTS")"
+    if [ "$NEW_PM_FE" = "1" ] && [ "$OLD_PM_FE" != "1" ]; then
+      add_finding critical proc-macro-fetch-exec "proc-macro source${PM_LOC} newly downloads and executes a remote payload at compile time"
+      write_pm_excerpt "$NEW_SRC" "$PM_FILE" "$PM_LINE" "$PM_EXCERPT" "proc-macro source of $CRATE $NEWV"
+    elif [ "$NEW_PM_ALARM" = "1" ] && [ "$OLD_PM_ALARM" != "1" ]; then
+      add_finding critical proc-macro-alarm "proc-macro source${PM_LOC} newly references process / network / fs APIs (executes inside the compiler at compile time)"
+      write_pm_excerpt "$NEW_SRC" "$PM_FILE" "$PM_LINE" "$PM_EXCERPT" "proc-macro source of $CRATE $NEWV"
+    fi
+  fi
 fi
 
 # --- native links lane -----------------------------------------------------
@@ -87,25 +115,7 @@ fi
 
 # --- overall tier + JSON ---------------------------------------------------
 overall="$(max_tier "$TSV")"
-
-OVERALL="$overall" python3 - "$TSV" > "$JSON" <<'PY'
-import json, os, sys
-tsv = sys.argv[1]
-findings = []
-try:
-    with open(tsv, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.rstrip("\n")
-            if not line:
-                continue
-            tier, _, rest = line.partition("\t")
-            kind, _, detail = rest.partition("\t")
-            findings.append({"tier": tier, "kind": kind, "detail": detail})
-except FileNotFoundError:
-    pass
-print(json.dumps({"tier": os.environ.get("OVERALL", "none"), "findings": findings},
-                 ensure_ascii=False))
-PY
+"$(rsa_bin)" tsv-to-json findings "$overall" "$TSV" > "$JSON"
 
 log "inspect_source: $CRATE ${OLDV:-<new>} -> $NEWV source tier=$overall findings=$(count_lines "$TSV")"
 cat "$JSON"

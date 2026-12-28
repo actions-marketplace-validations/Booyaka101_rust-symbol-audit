@@ -47,7 +47,7 @@ OUTDIR="${3:?out dir required}"
 mkdir -p "$OUTDIR"
 TSV="$OUTDIR/newdep_findings.tsv"
 : > "$TSV"
-rm -f "$OUTDIR/build_rs_excerpt.txt"
+rm -f "$OUTDIR/build_rs_excerpt.txt" "$OUTDIR/proc_macro_excerpt.txt"
 
 YOUNG_DAYS="${RSA_NEWDEP_YOUNG_DAYS:-30}"
 LOW_DOWNLOADS="${RSA_NEWDEP_LOW_DOWNLOADS:-10000}"
@@ -82,7 +82,7 @@ if [ ! -f "$META" ]; then
   elif [ "${RSA_CHECK_PROVENANCE:-1}" = "1" ] && command -v curl >/dev/null 2>&1; then
     fetched="$(find "$CACHE" -maxdepth 1 -name '*.json' 2>/dev/null | awk 'END{print NR+0}')"
     if [ "$fetched" -lt "${RSA_DEPMETA_MAX:-25}" ]; then
-      curl -sS -m 20 -A "rust-symbol-audit (github action)" \
+      curl -fsS -m 20 -A "rust-symbol-audit (github action)" \
         "https://crates.io/api/v1/crates/${DEP}" -o "$META" 2>/dev/null || rm -f "$META"
       [ -s "$META" ] || rm -f "$META"
     else
@@ -91,32 +91,10 @@ if [ ! -f "$META" ]; then
   fi
 fi
 
-# AGE_SECS \t DOWNLOADS \t AGE_STR, any field "unknown" when unavailable.
+RSA_BIN="$(rsa_bin)"
+# AGE_SECS \t DOWNLOADS \t HAS_REPO \t AGE_STR, any field "unknown" when unavailable.
 read -r AGE_SECS DOWNLOADS HAS_REPO AGE_STR <<EOF2
-$(PYTHONPATH="$HERE" python3 - "$META" <<'PY'
-import json, os, sys
-from datetime import datetime, timezone
-from agefmt import rel_age
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    data = {}
-c = data.get("crate") or {}
-secs = None
-try:
-    ts = datetime.fromisoformat(str(c.get("created_at")).replace("Z", "+00:00"))
-    secs = (datetime.now(timezone.utc) - ts.astimezone(timezone.utc)).total_seconds()
-except (TypeError, ValueError):
-    pass
-dl = c.get("downloads")
-has_repo = "unknown" if not data else ("1" if c.get("repository") else "0")
-print("%s\t%s\t%s\t%s" % (
-    int(secs) if secs is not None else "unknown",
-    dl if isinstance(dl, int) else "unknown",
-    has_repo,
-    rel_age(max(secs, 0)) if secs is not None else "unknown"))
-PY
-)
+$("$RSA_BIN" depmeta-check "$META" "$DEP")
 EOF2
 
 young=0; low=0; meta_known=0
@@ -173,11 +151,11 @@ fi
 # crate it shadows is one you already depend on. So this only alarms when the
 # youth/adoption gate also trips; otherwise it is a note.
 if [ -n "${RSA_TREE_NAMES:-}" ] && [ -f "${RSA_TREE_NAMES}" ] && [ "${RSA_TYPOSQUAT_DISTANCE:-1}" != "0" ]; then
-  if SQUAT="$(python3 "$HERE/typosquat.py" "$DEP" "$RSA_TREE_NAMES" "${RSA_TYPOSQUAT_DISTANCE:-1}")"; then
+  if SQUAT="$("$RSA_BIN" typosquat "$DEP" "$RSA_TREE_NAMES" "${RSA_TYPOSQUAT_DISTANCE:-1}")"; then
     SQ_DIST="${SQUAT%%	*}"; SQ_NEAR="${SQUAT#*	}"
     if [ "$young" -eq 1 ] || [ "$low" -eq 1 ]; then
-      if [ "$(fact fetch_exec "$FACTS")" = "1" ]; then
-        add_finding critical new-dep-typosquat "new dependency \`$DEP\` $DEPV $CTX is $SQ_DIST character from \`$SQ_NEAR\`, which your tree already depends on, AND ships a build script that downloads and executes a remote payload — this is the arrayref/proc-macro1 pattern exactly"
+      if [ "$(fact fetch_exec "$FACTS")" = "1" ] || [ "$(fact pm_fetch_exec "$FACTS")" = "1" ]; then
+        add_finding critical new-dep-typosquat "new dependency \`$DEP\` $DEPV $CTX is $SQ_DIST character from \`$SQ_NEAR\`, which your tree already depends on, AND ships compile-time code that downloads and executes a remote payload (the arrayref/proc-macro1 pattern)"
       else
         add_finding high new-dep-typosquat "new dependency \`$DEP\` $DEPV $CTX is $SQ_DIST character from \`$SQ_NEAR\`, which your tree already depends on — a brand-new near-miss of a crate you already use is how the 2026-08-20 proc-macro1 typosquat entered trees; confirm you meant to add this one"
       fi
@@ -190,7 +168,24 @@ if [ -n "${RSA_TREE_NAMES:-}" ] && [ -f "${RSA_TREE_NAMES}" ] && [ "${RSA_TYPOSQ
 fi
 
 if [ "$(fact proc_macro "$FACTS")" = "1" ]; then
-  add_finding high new-dep-proc-macro "new dependency \`$DEP\` $DEPV $CTX is a proc-macro — it executes code inside the compiler when your project builds"
+  PM_FE="$(fact pm_fetch_exec "$FACTS")"
+  PM_FILE="$(fact pm_match_file "$FACTS")"
+  PM_LINE="$(fact pm_match_line "$FACTS")"
+  PM_LOC="${PM_FILE:+ ($PM_FILE:${PM_LINE:-1})}"
+  if [ "$PM_FE" = "1" ]; then
+    if [ "$young" -eq 1 ] || [ "$low" -eq 1 ]; then
+      add_finding critical proc-macro-fetch-exec "new proc-macro dependency \`$DEP\` $DEPV $CTX${PM_LOC} downloads and executes a remote payload inside the compiler"
+    elif [ "$meta_known" -eq 1 ]; then
+      add_finding medium proc-macro-fetch-exec "new proc-macro dependency \`$DEP\` $DEPV${PM_LOC} references remote fetch and execution; \`$DEP\` is established $CTX, review the excerpt"
+      add_finding high new-dep-proc-macro "new dependency \`$DEP\` $DEPV $CTX is a proc-macro (executes code inside the compiler when your project builds)"
+    else
+      add_finding medium proc-macro-fetch-exec "new proc-macro dependency \`$DEP\` $DEPV${PM_LOC} references remote fetch and execution; crates.io metadata is unavailable so its age and adoption could not be checked, review the excerpt"
+      add_finding high new-dep-proc-macro "new dependency \`$DEP\` $DEPV $CTX is a proc-macro (executes code inside the compiler when your project builds)"
+    fi
+    write_pm_excerpt "$SRC" "$PM_FILE" "$PM_LINE" "$OUTDIR/proc_macro_excerpt.txt" "proc-macro source of $DEP $DEPV"
+  else
+    add_finding high new-dep-proc-macro "new dependency \`$DEP\` $DEPV $CTX is a proc-macro — it executes code inside the compiler when your project builds"
+  fi
 fi
 
 LINKS="$(fact links "$FACTS")"
